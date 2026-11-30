@@ -12,6 +12,11 @@ the tie the same way Wordle.py does: a guess that could itself be the answer
 (i.e. is in S) is preferred over one that can't.  If that still leaves several
 guesses, the player picks one of them uniformly at random.
 
+Endgame (--endgame N, default 0 = off): once N or fewer answers remain, the
+player stops minimizing bits and instead plays exactly optimally, minimizing
+the expected number of guesses still needed (averaged over the answers left,
+all equally likely).  Every guess achieving that minimum is a branch.
+
 So for a fixed answer the game is a tree: each node is a candidate set S, each
 tied optimal guess is a branch (equally weighted), and the answer's response
 to that guess determines the child node.  This script walks the whole tree
@@ -21,6 +26,7 @@ its mean.
 Usage:
     python answer_difficulty.py woozy
     python answer_difficulty.py --tree jazzy
+    python answer_difficulty.py --endgame 20 --tree woozy
     python answer_difficulty.py --start=trice,salon woozy
     python answer_difficulty.py --hard --dbname plausible-wordle.sqlite woozy jazzy
 """
@@ -36,7 +42,7 @@ from fractions import Fraction
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TIE_TOLERANCE = 1e-9   # bits; h values closer than this count as tied
+TIE_TOLERANCE = 1e-9   # bits (or guesses, in the endgame); closer values count as tied
 
 
 def log(msg):
@@ -83,18 +89,22 @@ def load(db_path):
 
 
 class Solver:
-    def __init__(self, guesses, answers, R, hard_mode=False):
+    def __init__(self, guesses, answers, R, hard_mode=False, endgame=0):
         self.guesses = guesses
         self.answers = answers
         self.R = R
         self.hard_mode = hard_mode
+        self.endgame = endgame
         self.gidx = {g: i for i, g in enumerate(guesses)}
         self.aidx = {a: i for i, a in enumerate(answers)}
+        # answer index -> guess index (every answer must also be a valid guess)
+        self.answer_as_guess = np.array([self.gidx[a] for a in answers])
         # guess index -> answer index (or -1 if the guess can't be an answer)
         self.guess_as_answer = np.array([self.aidx.get(g, -1) for g in guesses])
         self.L = np.zeros(len(answers) + 1)
         self.L[1:] = np.log2(np.arange(1, len(answers) + 1))
-        self._best = {}   # candidate set (bytes) -> (h, [optimal guess indexes])
+        self._best = {}   # candidate set (bytes) -> (description, [optimal guess indexes])
+        self._exact = {}  # candidate set (bytes) -> (expected guesses, [optimal guess indexes])
         self._dist = {}   # (candidate set, answer) -> {num guesses: probability}
 
     def expected_uncertainty(self, S, pool):
@@ -105,21 +115,77 @@ class Solver:
         counts = np.bincount(keys.ravel(), minlength=len(pool) * 256)
         return self.L[counts[keys]].sum(axis=1) / n
 
+    def pool(self, S):
+        """Guess indexes the player may use when the candidates are S."""
+        if self.hard_mode:
+            return self.answer_as_guess[S]
+        return np.arange(len(self.guesses))
+
     def optimal_guesses(self, S):
         key = S.tobytes()
         if key not in self._best:
-            if self.hard_mode:
-                pool = np.array([g for g in range(len(self.guesses))
-                                 if self.guess_as_answer[g] in set(S.tolist())])
+            if len(S) <= self.endgame:
+                cost, best = self.exact(S)
+                self._best[key] = (f"exact: {cost:.3f} more guesses expected", best)
             else:
-                pool = np.arange(len(self.guesses))
-            h = self.expected_uncertainty(S, pool)
-            hmin = h.min()
-            tied = pool[h <= hmin + TIE_TOLERANCE]
-            compatible = tied[np.isin(self.guess_as_answer[tied], S)]
-            best = compatible if len(compatible) else tied
-            self._best[key] = (float(hmin), [int(g) for g in best])
+                pool = self.pool(S)
+                h = self.expected_uncertainty(S, pool)
+                hmin = h.min()
+                tied = pool[h <= hmin + TIE_TOLERANCE]
+                compatible = tied[np.isin(self.guess_as_answer[tied], S)]
+                best = compatible if len(compatible) else tied
+                self._best[key] = (f"expected {hmin:.3f} bits", [int(g) for g in best])
         return self._best[key]
+
+    def exact(self, S):
+        """(min expected number of guesses to finish, [all guesses achieving it]) for candidates S.
+
+        f(S) = min over g of  1 + sum over responses r other than all-green of |B_r|/|S| * f(B_r)
+
+        Guesses are tried in order of a lower bound on that cost, which assumes
+        every non-winning bucket will be finished as fast as is conceivable:
+        a bucket of size m costs at least (2m - 1)/m, i.e. guess one of its
+        words and have it split the rest into singletons.  Once the bound
+        exceeds the best cost found, no remaining guess can match it.
+        """
+        key = S.tobytes()
+        if key in self._exact:
+            return self._exact[key]
+        n = len(S)
+        if n == 1:
+            result = (1.0, [int(self.answer_as_guess[S[0]])])
+            self._exact[key] = result
+            return result
+        pool = self.pool(S)
+        sub = self.R[np.ix_(pool, S)].astype(np.int64)
+        keys = sub + (np.arange(len(pool), dtype=np.int64) * 256)[:, None]
+        counts = np.bincount(keys.ravel(), minlength=len(pool) * 256).reshape(len(pool), 256)
+        is_cand = np.isin(self.guess_as_answer[pool], S).astype(np.int64)
+        n_buckets = (counts > 0).sum(axis=1) - is_cand        # buckets that don't win now
+        lower = 1 + (2 * (n - is_cand) - n_buckets) / n
+        order = np.argsort(lower, kind="stable")
+        best_cost, best = np.inf, []
+        for i in order:
+            if lower[i] > best_cost + TIE_TOLERANCE:
+                break
+            g = int(pool[i])
+            responses = self.R[g, S]
+            win = self.R[g, self.guess_as_answer[g]] if self.guess_as_answer[g] >= 0 else -1
+            cost = 1.0
+            for r in np.unique(responses):
+                if r == win:
+                    continue
+                B = S[responses == r]
+                cost += len(B) / n * (1.0 if len(B) == 1 else self.exact(B)[0])
+                if cost > best_cost + TIE_TOLERANCE:
+                    break
+            if cost < best_cost - TIE_TOLERANCE:
+                best_cost, best = cost, [g]
+            elif cost <= best_cost + TIE_TOLERANCE:
+                best.append(g)
+        result = (best_cost, best)
+        self._exact[key] = result
+        return result
 
     def narrow(self, S, g, a):
         """Candidates in S that give the same response to guess g as answer a does."""
@@ -149,7 +215,7 @@ class Solver:
         Tied guesses that leave the same candidate set for this answer lead to
         identical subtrees, so they are printed as one branch.
         """
-        h, best = self.optimal_guesses(S)
+        how, best = self.optimal_guesses(S)
         groups = {}   # child candidate set (or None if solved) -> [guess indexes]
         for g in best:
             child = None if self.guess_as_answer[g] == a else self.narrow(S, g, a).tobytes()
@@ -165,7 +231,7 @@ class Solver:
             else:
                 S2 = np.frombuffer(child, dtype=S.dtype)
                 out.append(f"{indent}{depth + 1}. {label}  {len(S)} -> {len(S2)} left "
-                           f"(expected {h:.3f} bits)  p={float(w):.4f}")
+                           f"({how})  p={float(w):.4f}")
                 self.tree(S2, a, depth + 1, w, out)
 
     def rate(self, answer, start=(), show_tree=False):
@@ -197,6 +263,7 @@ class Solver:
             "answer": answer,
             "start": list(start),
             "hard_mode": self.hard_mode,
+            "endgame": self.endgame,
             "expected_guesses": round(float(mean), 6),
             "distribution": {k: round(float(dist[k]), 6) for k in sorted(dist)},
             "max_guesses": max(dist),
@@ -213,11 +280,13 @@ def main():
     ap.add_argument("--dbfolder", default=os.path.join(HERE, "..", "db"))
     ap.add_argument("--hard", action="store_true", help="hard mode: only guess words that could be the answer")
     ap.add_argument("--start", default="", help="comma-separated fixed opening guesses, e.g. trice,salon")
+    ap.add_argument("--endgame", type=int, default=0, metavar="N",
+                    help="play exactly optimally (min expected guesses) once N or fewer answers remain")
     ap.add_argument("--tree", action="store_true", help="also print every path through the tree of play")
     args = ap.parse_args()
 
     guesses, answers, R = load(os.path.join(args.dbfolder, args.dbname))
-    solver = Solver(guesses, answers, R, hard_mode=args.hard)
+    solver = Solver(guesses, answers, R, hard_mode=args.hard, endgame=args.endgame)
     start = [w.strip().lower() for w in args.start.split(",") if w.strip()]
     results = [solver.rate(a.lower(), start, args.tree) for a in args.answers]
     for r in results:
