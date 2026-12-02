@@ -12,10 +12,25 @@ the tie the same way Wordle.py does: a guess that could itself be the answer
 (i.e. is in S) is preferred over one that can't.  If that still leaves several
 guesses, the player picks one of them uniformly at random.
 
+Objective (--objective, default entropy): what "best guess" means above the
+endgame.  entropy minimizes h as above; parts maximizes the number of distinct
+responses (Hartley entropy, the "most parts" rule from Mastermind); minimax
+minimizes the size of the largest bucket (Knuth's Mastermind rule).  The same
+tie-breaking applies to all three.
+
 Endgame (--endgame N, default 0 = off): once N or fewer answers remain, the
 player stops minimizing bits and instead plays exactly optimally, minimizing
 the expected number of guesses still needed (averaged over the answers left,
 all equally likely).  Every guess achieving that minimum is a branch.
+
+Lookahead (--lookahead K, default 0 = off): with more than the endgame number
+of answers left, instead of taking the single best guess by bits, the player
+shortlists the K best guesses by bits and picks the one with the lowest
+estimated expected number of guesses, looking two guesses deep: for each
+response to the guess it assumes the best follow-up guess (again from that
+bucket's K best by bits) and values whatever is left after that with the exact
+solver if it is within the endgame size, or with an estimate of the expected
+guesses for a set of that size (see estimated_guesses) if not.
 
 So for a fixed answer the game is a tree: each node is a candidate set S, each
 tied optimal guess is a branch (equally weighted), and the answer's response
@@ -27,6 +42,7 @@ Usage:
     python answer_difficulty.py woozy
     python answer_difficulty.py --tree jazzy
     python answer_difficulty.py --endgame 20 --tree woozy
+    python answer_difficulty.py --endgame 50 --lookahead 10 --tree woozy
     python answer_difficulty.py --start=trice,salon woozy
     python answer_difficulty.py --hard --dbname plausible-wordle.sqlite woozy jazzy
 """
@@ -43,6 +59,19 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TIE_TOLERANCE = 1e-9   # bits (or guesses, in the endgame); closer values count as tied
+
+
+def estimated_guesses(m):
+    """Rough expected number of guesses to finish from m equally likely answers.
+
+    Used only by --lookahead, for sets too big to solve exactly.  Fitted to
+    exact solves of sets reached in play on the 2315-answer db (8 -> 2.10,
+    15 -> 2.29, 35 -> 2.47, 75 -> 2.65), and never below the (2m - 1)/m
+    lower bound.
+    """
+    if m <= 1:
+        return float(m)
+    return max((2 * m - 1) / m, 1.55 + 0.18 * np.log2(m))
 
 
 def log(msg):
@@ -89,12 +118,15 @@ def load(db_path):
 
 
 class Solver:
-    def __init__(self, guesses, answers, R, hard_mode=False, endgame=0):
+    def __init__(self, guesses, answers, R, hard_mode=False, endgame=0, lookahead=0, objective="entropy"):
         self.guesses = guesses
         self.answers = answers
         self.R = R
         self.hard_mode = hard_mode
         self.endgame = endgame
+        self.lookahead = lookahead
+        self.objective = objective
+        self._value = {}  # (candidate set, depth) -> estimated expected guesses
         self.gidx = {g: i for i, g in enumerate(guesses)}
         self.aidx = {a: i for i, a in enumerate(answers)}
         # answer index -> guess index (every answer must also be a valid guess)
@@ -115,6 +147,19 @@ class Solver:
         counts = np.bincount(keys.ravel(), minlength=len(pool) * 256)
         return self.L[counts[keys]].sum(axis=1) / n
 
+    def score_guesses(self, S, pool):
+        """(score to minimize for each guess in pool, formatter for the best score)."""
+        if self.objective == "entropy":
+            return self.expected_uncertainty(S, pool), lambda v: f"expected {v:.3f} bits"
+        sub = self.R[np.ix_(pool, S)].astype(np.int64)
+        keys = sub + (np.arange(len(pool), dtype=np.int64) * 256)[:, None]
+        counts = np.bincount(keys.ravel(), minlength=len(pool) * 256).reshape(len(pool), 256)
+        if self.objective == "parts":
+            return -(counts > 0).sum(axis=1).astype(float), lambda v: f"{-v:.0f} responses"
+        if self.objective == "minimax":
+            return counts.max(axis=1).astype(float), lambda v: f"largest bucket {v:.0f}"
+        raise ValueError(f"unknown objective {self.objective}")
+
     def pool(self, S):
         """Guess indexes the player may use when the candidates are S."""
         if self.hard_mode:
@@ -127,15 +172,54 @@ class Solver:
             if len(S) <= self.endgame:
                 cost, best = self.exact(S)
                 self._best[key] = (f"exact: {cost:.3f} more guesses expected", best)
+            elif self.lookahead:
+                cands = self.shortlist(S)
+                costs = np.array([self.guess_cost(S, g, 1) for g in cands])
+                cmin = costs.min()
+                best = [int(g) for g, c in zip(cands, costs) if c <= cmin + TIE_TOLERANCE]
+                self._best[key] = (f"lookahead: ~{cmin:.3f} more guesses expected", best)
             else:
                 pool = self.pool(S)
-                h = self.expected_uncertainty(S, pool)
-                hmin = h.min()
-                tied = pool[h <= hmin + TIE_TOLERANCE]
+                score, how = self.score_guesses(S, pool)
+                smin = score.min()
+                tied = pool[score <= smin + TIE_TOLERANCE]
                 compatible = tied[np.isin(self.guess_as_answer[tied], S)]
                 best = compatible if len(compatible) else tied
-                self._best[key] = (f"expected {hmin:.3f} bits", [int(g) for g in best])
+                self._best[key] = (how(smin), [int(g) for g in best])
         return self._best[key]
+
+    def shortlist(self, S):
+        """The K best guesses for S by expected bits, plus any tied with the K-th."""
+        pool = self.pool(S)
+        h = self.expected_uncertainty(S, pool)
+        k = min(self.lookahead, len(pool))
+        cutoff = np.partition(h, k - 1)[k - 1]
+        return [int(g) for g in pool[h <= cutoff + TIE_TOLERANCE]]
+
+    def guess_cost(self, S, g, depth):
+        """Estimated expected guesses to finish from S if the next guess is g."""
+        n = len(S)
+        responses = self.R[g, S]
+        win = self.R[g, self.guess_as_answer[g]] if self.guess_as_answer[g] >= 0 else -1
+        cost = 1.0
+        for r in np.unique(responses):
+            if r != win:
+                B = S[responses == r]
+                cost += len(B) / n * self.value(B, depth)
+        return cost
+
+    def value(self, S, depth):
+        """Estimated expected guesses to finish from S, searching `depth` more guesses."""
+        if len(S) == 1:
+            return 1.0
+        if len(S) <= self.endgame:
+            return self.exact(S)[0]
+        if depth == 0:
+            return estimated_guesses(len(S))
+        key = (S.tobytes(), depth)
+        if key not in self._value:
+            self._value[key] = min(self.guess_cost(S, g, depth - 1) for g in self.shortlist(S))
+        return self._value[key]
 
     def exact(self, S):
         """(min expected number of guesses to finish, [all guesses achieving it]) for candidates S.
@@ -264,6 +348,7 @@ class Solver:
             "start": list(start),
             "hard_mode": self.hard_mode,
             "endgame": self.endgame,
+            "lookahead": self.lookahead,
             "expected_guesses": round(float(mean), 6),
             "distribution": {k: round(float(dist[k]), 6) for k in sorted(dist)},
             "max_guesses": max(dist),
@@ -282,11 +367,16 @@ def main():
     ap.add_argument("--start", default="", help="comma-separated fixed opening guesses, e.g. trice,salon")
     ap.add_argument("--endgame", type=int, default=0, metavar="N",
                     help="play exactly optimally (min expected guesses) once N or fewer answers remain")
+    ap.add_argument("--objective", choices=["entropy", "parts", "minimax"], default="entropy",
+                    help="how to pick the best guess: min expected bits, most distinct responses, "
+                         "or smallest largest bucket")
+    ap.add_argument("--lookahead", type=int, default=0, metavar="K",
+                    help="above the endgame, pick among the K best guesses by bits by looking two guesses deep")
     ap.add_argument("--tree", action="store_true", help="also print every path through the tree of play")
     args = ap.parse_args()
 
     guesses, answers, R = load(os.path.join(args.dbfolder, args.dbname))
-    solver = Solver(guesses, answers, R, hard_mode=args.hard, endgame=args.endgame)
+    solver = Solver(guesses, answers, R, hard_mode=args.hard, endgame=args.endgame, lookahead=args.lookahead, objective=args.objective)
     start = [w.strip().lower() for w in args.start.split(",") if w.strip()]
     results = [solver.rate(a.lower(), start, args.tree) for a in args.answers]
     for r in results:
