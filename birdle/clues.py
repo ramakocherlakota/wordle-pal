@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Ported from wingsearch (https://github.com/navarog/wingsearch), src/app/daily/daily-clues.ts.
+# Unlike the rest of this repo (MIT), this file is licensed under GPL-3.0.
 """Birdle's clues, and the guess-by-answer response matrix built from them.
 
 Birdle (https://navarog.github.io/wingsearch/birdle) is a daily game on Wingspan bird cards. Each

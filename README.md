@@ -97,3 +97,8 @@ means to solve the four-word Quordle DOUGH, CLUMP, GRASS, and ALIBI, starting wi
 ## Best first guesses and first two guesses
 
 The `good-guesses` directory contains lists of best first guesses and best two-guesses.  
+
+## License
+
+MIT, see [`LICENSE`](LICENSE). The one exception is `birdle/clues.py`, a port of GPL-3.0 code from
+[wingsearch](https://github.com/navarog/wingsearch), which stays under GPL-3.0.

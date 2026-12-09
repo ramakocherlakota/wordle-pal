@@ -19,7 +19,8 @@ first guesses, tells you the most, and how many guesses perfect play then takes.
 
 * `clues.py`: the seven clues, ported from wingsearch's
   [`daily-clues.ts`](https://github.com/navarog/wingsearch/blob/master/src/app/daily/daily-clues.ts)
-  (GPL-3.0), and the 707 x 557 guess-by-answer response matrix. Run it directly to check the port
+  (GPL-3.0), and the 707 x 557 guess-by-answer response matrix. Because it is a port of GPL code,
+  this one file is licensed GPL-3.0; everything else in the repo is MIT (see `LICENSE`). Run it directly to check the port
   against the cases in wingsearch's own `daily-clues.spec.ts`.
 * `openers.py`: ranks first guesses and all 249,571 blind pairs of first guesses by number of
   different responses and by expected bits left. A few seconds.
