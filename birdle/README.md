@@ -17,11 +17,9 @@ first guesses, tells you the most, and how many guesses perfect play then takes.
 
 ## The scripts
 
-* `clues.py`: the seven clues, ported from wingsearch's
-  [`daily-clues.ts`](https://github.com/navarog/wingsearch/blob/master/src/app/daily/daily-clues.ts)
-  (GPL-3.0), and the 707 x 557 guess-by-answer response matrix. Because it is a port of GPL code,
-  this one file is licensed GPL-3.0; everything else in the repo is MIT (see `LICENSE`). Run it directly to check the port
-  against the cases in wingsearch's own `daily-clues.spec.ts`.
+* `clues.py`: the seven tiles, implemented from the game's published rules (its how-to-play sheet
+  and tile legend), and the 707 x 557 table of what every guess shows against every possible answer.
+  Run it directly for sanity checks against facts on the cards and in the rules.
 * `openers.py`: ranks first guesses and all 249,571 blind pairs of first guesses by number of
   different responses and by expected bits left. A few seconds.
 * `optimal.py`: scores every first guess with exactly optimal play after it (about 20 seconds), and
@@ -33,7 +31,8 @@ python openers.py --top 15
 python optimal.py --opener "Little Ringed Plover" --pair "Chiloé Wigeon,White-Browed Tit-Spinetail"
 ```
 
-The card data is wingsearch's `src/assets/data/master.json`. It is not in this repo: the scripts
+The card data is the card spreadsheet the wingsearch site uses, `src/assets/data/master.json` in
+[its repo](https://github.com/navarog/wingsearch). It is not in this repo: the scripts
 download it once into `birdle/.cache/` (gitignored), or take `--data path/to/master.json`.
 
 ## Results (card data as of December 2026)
